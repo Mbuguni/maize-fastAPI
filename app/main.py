@@ -2,7 +2,7 @@ import os
 import re
 import json
 from typing import Dict, Optional
-from xml.parsers.expat import model
+import logging
 
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
@@ -12,12 +12,19 @@ app = FastAPI(title="Maize Disease Recommendations API")
 
 API_KEY = os.getenv("API_KEY", "CHANGE_ME")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "CHANGE_ME")
-MODEL_NAME = os.getenv("GEMINI_MODEL", "models/gemini-2.5-flash")
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
 if not GEMINI_API_KEY or GEMINI_API_KEY == "CHANGE_ME":
     raise RuntimeError("GEMINI_API_KEY is not set")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
+
+# logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# last raw response for debugging
+LAST_GEMINI_RAW: Optional[str] = None
 
 # ─────────────────────────────────────────────
 # FALLBACK RESPONSES
@@ -125,6 +132,8 @@ def extract_json(text: str) -> dict:
 
 
 def call_gemini(payload) -> dict:
+    global LAST_GEMINI_RAW
+    
     prompt = f"""
 You are an agricultural expert assistant for East African farmers.
 A maize leaf image was analyzed by a TFLite model.
@@ -151,12 +160,51 @@ Use exactly these keys:
   ]
 }}
 """
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-    )
-    text = clean_response(response.text)
-    return extract_json(text)
+    try:
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=prompt,
+        )
+        # Try common response shapes from the GenAI SDK
+        text = None
+        if hasattr(response, "text") and response.text:
+            text = response.text
+        else:
+            # Try nested output/content structure
+            try:
+                out = getattr(response, "output", None)
+                if out:
+                    # handle list-like output
+                    if isinstance(out, (list, tuple)) and len(out) > 0:
+                        first = out[0]
+                        c = getattr(first, "content", None)
+                        if c and isinstance(c, (list, tuple)) and len(c) > 0:
+                            text = getattr(c[0], "text", None) or str(c[0])
+                        else:
+                            text = str(first)
+                    else:
+                        text = str(out)
+            except Exception:
+                text = None
+
+        if not text:
+            # Fallback to stringifying the whole response
+            text = str(response)
+
+        # store raw text for debugging
+        LAST_GEMINI_RAW = text
+
+        logger.info("Gemini raw response: %s", text)
+        text = clean_response(text)
+        return extract_json(text)
+    except Exception as e:
+        logger.exception("Gemini call failed")
+        # try to capture response string if available
+        try:
+            LAST_GEMINI_RAW = str(response)
+        except Exception:
+            pass
+        raise
 
 class RecommendationRequest(BaseModel):
     label: str = Field(..., min_length=1)
@@ -170,6 +218,7 @@ def recommendations(payload: RecommendationRequest, x_api_key: str = Header(None
     if x_api_key != API_KEY:
         raise HTTPException(status_code=401, detail="Invalid API key")
 
+    last_exc = None
     try:
         parsed = call_gemini(payload)
         return {
@@ -179,7 +228,9 @@ def recommendations(payload: RecommendationRequest, x_api_key: str = Header(None
             "recommendations": parsed,
             "source": "gemini"
         }
-    except Exception:
+    except Exception as e:
+        logger.exception("First Gemini attempt failed")
+        last_exc = e
         # retry once
         try:
             parsed = call_gemini(payload)
@@ -190,14 +241,18 @@ def recommendations(payload: RecommendationRequest, x_api_key: str = Header(None
                 "recommendations": parsed,
                 "source": "gemini"
             }
-        except Exception:
+        except Exception as e2:
+            logger.exception("Second Gemini attempt failed")
+            last_exc = e2
             fallback = get_fallback(payload.label)
+            # include error message for local debugging
             return {
                 "label": payload.label,
                 "confidence": payload.confidence,
                 "image_name": payload.image_name,
                 "recommendations": fallback,
-                "source": "fallback"
+                "source": "fallback",
+                "gemini_error": str(last_exc)
             }
 
 

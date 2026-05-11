@@ -1,0 +1,14 @@
+name: maize-recommendation-api
+services:
+  - name: api
+    dockerfile_path: Dockerfile
+    github:
+      branch: main
+      deploy_on_push: true
+    envs:
+      - key: API_KEY
+        value: "local_test_key"
+      - key: GEMINI_API_KEY
+        value: "AIzaSyAG-xPyW_rQPs8IYGiT3BGzB-qvhffc-bE"
+      - key: GEMINI_MODEL
+        value: "models/gemini-2.5-flash"
