@@ -2,10 +2,11 @@ import os
 import re
 import json
 from typing import Dict, Optional
+from xml.parsers.expat import model
 
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
-import google.generativeai as genai
+from google import genai
 
 app = FastAPI(title="Maize Disease Recommendations API")
 
@@ -16,8 +17,7 @@ MODEL_NAME = os.getenv("GEMINI_MODEL", "models/gemini-2.5-flash")
 if not GEMINI_API_KEY or GEMINI_API_KEY == "CHANGE_ME":
     raise RuntimeError("GEMINI_API_KEY is not set")
 
-genai.configure(api_key=GEMINI_API_KEY)
-model = genai.GenerativeModel(MODEL_NAME)
+client = genai.Client(api_key=GEMINI_API_KEY)
 
 # ─────────────────────────────────────────────
 # FALLBACK RESPONSES
@@ -151,10 +151,12 @@ Use exactly these keys:
   ]
 }}
 """
-    response = model.generate_content(prompt)
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=prompt,
+    )
     text = clean_response(response.text)
     return extract_json(text)
-
 
 class RecommendationRequest(BaseModel):
     label: str = Field(..., min_length=1)
