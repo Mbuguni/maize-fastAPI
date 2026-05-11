@@ -1,0 +1,204 @@
+import os
+import re
+import json
+from typing import Dict, Optional
+
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
+import google.generativeai as genai
+
+app = FastAPI(title="Maize Disease Recommendations API")
+
+API_KEY = os.getenv("API_KEY", "CHANGE_ME")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "CHANGE_ME")
+MODEL_NAME = os.getenv("GEMINI_MODEL", "models/gemini-2.5-flash")
+
+if not GEMINI_API_KEY or GEMINI_API_KEY == "CHANGE_ME":
+    raise RuntimeError("GEMINI_API_KEY is not set")
+
+genai.configure(api_key=GEMINI_API_KEY)
+model = genai.GenerativeModel(MODEL_NAME)
+
+# ─────────────────────────────────────────────
+# FALLBACK RESPONSES
+# ─────────────────────────────────────────────
+FALLBACK_RESPONSES = {
+    "maize lethal necrosis": {
+        "title": "Ugonjwa wa Necrosis Hatari ya Mahindi (MLN)",
+        "summary": (
+            "MLN ni ugonjwa hatari sana unaosababishwa na mchanganyiko wa virusi viwili: "
+            "Maize Chlorotic Mottle Virus (MCMV) na Sugarcane Mosaic Virus (SCMV). "
+            "Ugonjwa huu unaweza kuangamiza shamba lote haraka sana na hauna tiba baada ya kuenea."
+        ),
+        "severity": "Juu",
+        "tips": [
+            "Ng'oa na teketeza (choma) mimea yote iliyoathirika mara moja bila kuchelewa.",
+            "Dhibiti wadudu wahusika hasa vidukari (aphids) kwa dawa kama Imidacloprid.",
+            "Tumia mbegu safi zilizoidhinishwa na zisizo na virusi vya MLN.",
+            "Epuka kulima mahindi karibu na mashamba yaliyoathirika na utekeleze mzunguko wa mazao.",
+            "Hakikisha zana za kilimo zinasafishwa vizuri kabla ya kutumia shambani."
+        ]
+    },
+    "maize streak virus": {
+        "title": "Ugonjwa wa Mistari ya Mahindi (MSV)",
+        "summary": (
+            "MSV ni ugonjwa unaosababishwa na virusi vya Maize Streak Virus unaoenezwa na "
+            "wadudu wadogo wanaoitwa leafhoppers. Dalili kuu ni mistari ya njano kwenye majani "
+            "ambayo hupunguza uwezo wa mmea kufanya usanisinuru na kupunguza mavuno kwa kiasi kikubwa."
+        ),
+        "severity": "Wastani",
+        "tips": [
+            "Dhibiti wadudu leafhoppers kwa dawa za wadudu kama Cypermethrin au Lambda-cyhalothrin.",
+            "Panda aina za mahindi zinazostahimili MSV kama SEEDCO SC403 au DK8031.",
+            "Panda mapema mwanzoni mwa msimu wa mvua ili kupunguza hatari ya kushambuliwa.",
+            "Ondoa na teketeza mimea iliyoathirika vibaya ili kuzuia kuenea kwa virusi.",
+            "Weka shamba safi kwa kuondoa magugu yanayoweza kuficha wadudu wahusika."
+        ]
+    },
+    "gray leaf spot": {
+        "title": "Ugonjwa wa Madoa ya Kijivu (GLS)",
+        "summary": (
+            "Gray Leaf Spot ni ugonjwa wa ukungu unaosababishwa na Cercospora zeae-maydis. "
+            "Huonekana kama madoa ya kijivu au kahawia kwenye majani yanayoenea haraka "
+            "katika hali ya unyevu na joto. Unaweza kupunguza mavuno kati ya 20% hadi 50%."
+        ),
+        "severity": "Wastani",
+        "tips": [
+            "Tumia dawa za ukungu (fungicide) kama Mancozeb au Propiconazole mapema iwezekanavyo.",
+            "Panda aina za mahindi zinazostahimili GLS kama H614D au DKC8033.",
+            "Tekeleza mzunguko wa mazao — usipande mahindi shamba moja mara mbili mfululizo.",
+            "Epuka umwagiliaji wa juu (overhead irrigation) ambao huongeza unyevu kwenye majani.",
+            "Baada ya mavuno, lima mabaki ya mimea ardhini ili kupunguza vyanzo vya ugonjwa."
+        ]
+    },
+    "healthy": {
+        "title": "Mahindi Yenye Afya Nzuri",
+        "summary": (
+            "Mmea wako wa mahindi unaonekana kuwa na afya nzuri. "
+            "Hakuna dalili za ugonjwa zilizogunduliwa. "
+            "Endelea na utunzaji mzuri ili kuhakikisha mavuno bora."
+        ),
+        "severity": "Chini",
+        "tips": [
+            "Endelea kumwagilia mara kwa mara kulingana na mahitaji ya mmea.",
+            "Weka mbolea ipasavyo — tumia NPK wakati wa kupanda na urea baadaye.",
+            "Angalia dalili za ugonjwa au wadudu kila wiki ili kugundua mapema.",
+            "Dhibiti magugu shambani ili kupunguza ushindani wa virutubisho.",
+            "Hakikisha mifereji ya maji inafanya kazi vizuri ili kuzuia maji kusimama."
+        ]
+    }
+}
+
+
+def get_fallback(label: str) -> dict:
+    label_lower = label.lower().strip()
+    if label_lower in FALLBACK_RESPONSES:
+        return FALLBACK_RESPONSES[label_lower]
+    if "necrosis" in label_lower or "mln" in label_lower:
+        return FALLBACK_RESPONSES["maize lethal necrosis"]
+    if "streak" in label_lower or "msv" in label_lower:
+        return FALLBACK_RESPONSES["maize streak virus"]
+    if "gray" in label_lower or "grey" in label_lower or "gls" in label_lower:
+        return FALLBACK_RESPONSES["gray leaf spot"]
+    if "healthy" in label_lower:
+        return FALLBACK_RESPONSES["healthy"]
+    return FALLBACK_RESPONSES["healthy"]
+
+
+def clean_response(text: str) -> str:
+    text = re.sub(r"```json\s*", "", text)
+    text = re.sub(r"```\s*", "", text)
+    return text.strip()
+
+
+def extract_json(text: str) -> dict:
+    # Try full parse
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    # Try extracting JSON block
+    match = re.search(r"\{.*\}", text, flags=re.S)
+    if not match:
+        raise ValueError("No JSON object found in Gemini response")
+    return json.loads(match.group(0))
+
+
+def call_gemini(payload) -> dict:
+    prompt = f"""
+You are an agricultural expert assistant for East African farmers.
+A maize leaf image was analyzed by a TFLite model.
+
+Prediction:
+- Disease: {payload.label}
+- Confidence: {payload.confidence:.1%}
+- All scores: {payload.scores}
+
+Respond in Swahili. Return ONLY a raw JSON object with NO markdown,
+NO code fences, NO extra text before or after.
+
+Use exactly these keys:
+{{
+  "title": "short disease title in Swahili",
+  "summary": "2-3 sentence summary of the disease in Swahili",
+  "severity": "Chini / Wastani / Juu",
+  "tips": [
+    "tip 1 in Swahili",
+    "tip 2 in Swahili",
+    "tip 3 in Swahili",
+    "tip 4 in Swahili",
+    "tip 5 in Swahili"
+  ]
+}}
+"""
+    response = model.generate_content(prompt)
+    text = clean_response(response.text)
+    return extract_json(text)
+
+
+class RecommendationRequest(BaseModel):
+    label: str = Field(..., min_length=1)
+    confidence: float = Field(..., ge=0.0, le=1.0)
+    scores: Dict[str, float]
+    image_name: Optional[str] = None
+
+
+@app.post("/recommendations")
+def recommendations(payload: RecommendationRequest, x_api_key: str = Header(None)):
+    if x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+    try:
+        parsed = call_gemini(payload)
+        return {
+            "label": payload.label,
+            "confidence": payload.confidence,
+            "image_name": payload.image_name,
+            "recommendations": parsed,
+            "source": "gemini"
+        }
+    except Exception:
+        # retry once
+        try:
+            parsed = call_gemini(payload)
+            return {
+                "label": payload.label,
+                "confidence": payload.confidence,
+                "image_name": payload.image_name,
+                "recommendations": parsed,
+                "source": "gemini"
+            }
+        except Exception:
+            fallback = get_fallback(payload.label)
+            return {
+                "label": payload.label,
+                "confidence": payload.confidence,
+                "image_name": payload.image_name,
+                "recommendations": fallback,
+                "source": "fallback"
+            }
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "model": MODEL_NAME}
