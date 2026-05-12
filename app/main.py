@@ -7,6 +7,7 @@ import logging
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 from google import genai
+from fastapi import Request #for expert chatting
 
 app = FastAPI(title="Maize Disease Recommendations API")
 
@@ -259,3 +260,43 @@ def recommendations(payload: RecommendationRequest, x_api_key: str = Header(None
 @app.get("/health")
 def health():
     return {"status": "ok", "model": MODEL_NAME}
+
+from fastapi import Request
+
+class ChatRequest(BaseModel):
+    message: str
+    history: Optional[list] = None  # List of {"role":"...", "content":"..."}
+    scan_context: Optional[dict] = None
+
+@app.post("/chat")
+def chat(
+    payload: ChatRequest,
+    x_api_key: str = Header(None),
+):
+    if x_api_key != API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+    # Compose a prompt for Gemini using the user's message, chat history, scan_context
+    prompt = "You are an expert agricultural chat assistant. "
+    if payload.scan_context:
+        prompt += f"\nRelevant scan info: {payload.scan_context}\n"
+    if payload.history:
+        for turn in payload.history[-10:]:
+            prompt += f"\n{turn['role'].capitalize()}: {turn['content']}"
+    prompt += f"\nExpert: {payload.message}\nAssistant (reply only in Swahili):"
+
+    # Call Gemini
+    try:
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=prompt,
+        )
+        # (Extract 'text' or use same cleaning as in recommendations)
+        if hasattr(response, "text") and response.text:
+            reply = response.text.strip()
+        else:
+            reply = str(response)
+        return {"reply": reply}
+    except Exception as e:
+        logger.exception("Gemini chat call failed")
+        return {"reply": "Samahani, kuna shida kwenye kupata majibu ya AI sasa hivi."}
