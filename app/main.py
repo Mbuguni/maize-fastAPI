@@ -7,7 +7,7 @@ import logging
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 from google import genai
-from fastapi import Request #for expert chatting
+from fastapi import Request
 
 app = FastAPI(title="Maize Disease Recommendations API")
 
@@ -20,11 +20,9 @@ if not GEMINI_API_KEY or GEMINI_API_KEY == "CHANGE_ME":
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-# logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# last raw response for debugging
 LAST_GEMINI_RAW: Optional[str] = None
 
 # ─────────────────────────────────────────────
@@ -94,12 +92,34 @@ FALLBACK_RESPONSES = {
             "Dhibiti magugu shambani ili kupunguza ushindani wa virutubisho.",
             "Hakikisha mifereji ya maji inafanya kazi vizuri ili kuzuia maji kusimama."
         ]
+    },
+
+    # ─────────────────────────────────────────────
+    # NON-MAIZE FALLBACK
+    # ─────────────────────────────────────────────
+    "not_maize": {
+        "title": "Mmea Huu Si Mahindi",
+        "summary": (
+            "Picha uliyopiga haikutambuliwa kama jani la mahindi. "
+            "Mfumo huu umeboreshwa kwa ajili ya kugundua magonjwa ya mahindi pekee. "
+            "Tafadhali piga picha ya jani la mahindi ili upate matokeo sahihi."
+        ),
+        "severity": "Haijulikani",
+        "tips": [
+            "Hakikisha unapiga picha ya jani la mahindi, si mmea mwingine.",
+            "Piga picha karibu zaidi ili mfumo uweze kutambua vizuri.",
+            "Hakikisha mwanga wa kutosha wakati wa kupiga picha.",
+            "Jani liwe wazi na lisifunikwe na vitu vingine.",
+            "Kama una wasiwasi kuhusu mmea mwingine, wasiliana na mtaalamu wa kilimo."
+        ]
     }
 }
 
 
 def get_fallback(label: str) -> dict:
     label_lower = label.lower().strip()
+
+    # Known maize diseases
     if label_lower in FALLBACK_RESPONSES:
         return FALLBACK_RESPONSES[label_lower]
     if "necrosis" in label_lower or "mln" in label_lower:
@@ -110,7 +130,9 @@ def get_fallback(label: str) -> dict:
         return FALLBACK_RESPONSES["gray leaf spot"]
     if "healthy" in label_lower:
         return FALLBACK_RESPONSES["healthy"]
-    return FALLBACK_RESPONSES["healthy"]
+
+    # Non-maize / unknown label
+    return FALLBACK_RESPONSES["not_maize"]
 
 
 def clean_response(text: str) -> str:
@@ -120,21 +142,36 @@ def clean_response(text: str) -> str:
 
 
 def extract_json(text: str) -> dict:
-    # Try full parse
     try:
         return json.loads(text)
     except json.JSONDecodeError:
         pass
-    # Try extracting JSON block
     match = re.search(r"\{.*\}", text, flags=re.S)
     if not match:
         raise ValueError("No JSON object found in Gemini response")
     return json.loads(match.group(0))
 
 
+def detect_language(text: str) -> str:
+    """
+    Simple language detector — checks for common Swahili words.
+    Returns 'sw' for Swahili, 'en' for English.
+    """
+    swahili_markers = [
+        "je", "ni", "na", "ya", "wa", "kwa", "una", "ina",
+        "ugonjwa", "shamba", "mahindi", "tafadhali", "jinsi",
+        "nini", "vipi", "hatua", "dawa", "mbegu", "mkulima",
+        "mazao", "msimu", "saidia", "naweza", "wewe", "mimi"
+    ]
+    words = text.lower().split()
+    hits = sum(1 for w in words if w in swahili_markers)
+    # If 2+ Swahili marker words found, treat as Swahili
+    return "sw" if hits >= 2 else "en"
+
+
 def call_gemini(payload) -> dict:
     global LAST_GEMINI_RAW
-    
+
     prompt = f"""
 You are an agricultural expert assistant for East African farmers.
 A maize leaf image was analyzed by a TFLite model.
@@ -144,14 +181,19 @@ Prediction:
 - Confidence: {payload.confidence:.1%}
 - All scores: {payload.scores}
 
-Respond in Swahili. Return ONLY a raw JSON object with NO markdown,
-NO code fences, NO extra text before or after.
+IMPORTANT RULES:
+- If the label suggests the image is NOT a maize leaf (e.g. unknown plant, 
+  wrong crop, unclear image), set severity to "Haijulikani" and instruct 
+  the farmer to retake the photo with a maize leaf.
+- Always respond in Swahili.
+- Return ONLY a raw JSON object with NO markdown, NO code fences, 
+  NO extra text before or after.
 
 Use exactly these keys:
 {{
   "title": "short disease title in Swahili",
-  "summary": "2-3 sentence summary of the disease in Swahili",
-  "severity": "Chini / Wastani / Juu",
+  "summary": "2-3 sentence summary in Swahili",
+  "severity": "Chini / Wastani / Juu / Haijulikani",
   "tips": [
     "tip 1 in Swahili",
     "tip 2 in Swahili",
@@ -166,16 +208,13 @@ Use exactly these keys:
             model=MODEL_NAME,
             contents=prompt,
         )
-        # Try common response shapes from the GenAI SDK
         text = None
         if hasattr(response, "text") and response.text:
             text = response.text
         else:
-            # Try nested output/content structure
             try:
                 out = getattr(response, "output", None)
                 if out:
-                    # handle list-like output
                     if isinstance(out, (list, tuple)) and len(out) > 0:
                         first = out[0]
                         c = getattr(first, "content", None)
@@ -189,23 +228,21 @@ Use exactly these keys:
                 text = None
 
         if not text:
-            # Fallback to stringifying the whole response
             text = str(response)
 
-        # store raw text for debugging
         LAST_GEMINI_RAW = text
-
         logger.info("Gemini raw response: %s", text)
         text = clean_response(text)
         return extract_json(text)
+
     except Exception as e:
         logger.exception("Gemini call failed")
-        # try to capture response string if available
         try:
             LAST_GEMINI_RAW = str(response)
         except Exception:
             pass
         raise
+
 
 class RecommendationRequest(BaseModel):
     label: str = Field(..., min_length=1)
@@ -232,7 +269,6 @@ def recommendations(payload: RecommendationRequest, x_api_key: str = Header(None
     except Exception as e:
         logger.exception("First Gemini attempt failed")
         last_exc = e
-        # retry once
         try:
             parsed = call_gemini(payload)
             return {
@@ -246,7 +282,6 @@ def recommendations(payload: RecommendationRequest, x_api_key: str = Header(None
             logger.exception("Second Gemini attempt failed")
             last_exc = e2
             fallback = get_fallback(payload.label)
-            # include error message for local debugging
             return {
                 "label": payload.label,
                 "confidence": payload.confidence,
@@ -257,46 +292,85 @@ def recommendations(payload: RecommendationRequest, x_api_key: str = Header(None
             }
 
 
-@app.get("/health")
-def health():
-    return {"status": "ok", "model": MODEL_NAME}
-
-from fastapi import Request
+# ─────────────────────────────────────────────
+# CHAT ENDPOINT
+# Rule: Swahili in → Swahili out
+#       English in → English out
+# ─────────────────────────────────────────────
 
 class ChatRequest(BaseModel):
     message: str
-    history: Optional[list] = None  # List of {"role":"...", "content":"..."}
+    history: Optional[list] = None
     scan_context: Optional[dict] = None
 
+
 @app.post("/chat")
-def chat(
-    payload: ChatRequest,
-    x_api_key: str = Header(None),
-):
+def chat(payload: ChatRequest, x_api_key: str = Header(None)):
     if x_api_key != API_KEY:
         raise HTTPException(status_code=401, detail="Invalid API key")
 
-    # Compose a prompt for Gemini using the user's message, chat history, scan_context
-    prompt = "You are an expert agricultural chat assistant. "
+    # Detect language from the message
+    lang = detect_language(payload.message)
+    
+    if lang == "sw":
+        language_instruction = (
+            "The expert is writing in Swahili. "
+            "You MUST reply in Swahili only. Do not use any English."
+        )
+    else:
+        language_instruction = (
+            "The expert is writing in English. "
+            "You MUST reply in English only. Do not use any Swahili."
+        )
+
+    # Build prompt
+    prompt = (
+        "You are an expert agricultural assistant specializing in "
+        "East African maize farming and plant diseases.\n"
+        f"{language_instruction}\n"
+    )
+
+    # Inject scan context if provided
     if payload.scan_context:
         prompt += f"\nRelevant scan info: {payload.scan_context}\n"
-    if payload.history:
-        for turn in payload.history[-10:]:
-            prompt += f"\n{turn['role'].capitalize()}: {turn['content']}"
-    prompt += f"\nExpert: {payload.message}\nAssistant (reply only in Swahili):"
 
-    # Call Gemini
+    # Inject last 10 turns of history
+    if payload.history:
+        prompt += "\nConversation history:\n"
+        for turn in payload.history[-10:]:
+            role = turn.get("role", "user").capitalize()
+            content = turn.get("content", "")
+            prompt += f"{role}: {content}\n"
+
+    prompt += f"\nExpert: {payload.message}\nAssistant:"
+
     try:
         response = client.models.generate_content(
             model=MODEL_NAME,
             contents=prompt,
         )
-        # (Extract 'text' or use same cleaning as in recommendations)
         if hasattr(response, "text") and response.text:
             reply = response.text.strip()
         else:
             reply = str(response)
-        return {"reply": reply}
+
+        return {
+            "reply": reply,
+            "detected_language": lang   # useful for Flutter to know
+        }
+
     except Exception as e:
         logger.exception("Gemini chat call failed")
-        return {"reply": "Samahani, kuna shida kwenye kupata majibu ya AI sasa hivi."}
+        if lang == "sw":
+            error_msg = "Samahani, kuna shida kwenye kupata majibu ya AI sasa hivi."
+        else:
+            error_msg = "Sorry, there was a problem getting an AI response right now."
+        return {
+            "reply": error_msg,
+            "detected_language": lang
+        }
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "model": MODEL_NAME}
